@@ -7,7 +7,8 @@ use rdkafka::consumer::{StreamConsumer, Consumer};
 use rdkafka::Message as KafkaMessage;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{mpsc, RwLock};
+use std::collections::HashMap;
 use std::env;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -15,6 +16,15 @@ struct UserMessage {
     user_id: String,
     content: String,
 }
+
+#[derive(Serialize, Deserialize)]
+struct ProcessedMessage {
+    user_id: String,
+    content: String,
+    processed: bool,
+}
+
+type Clients = Arc<RwLock<HashMap<String, mpsc::UnboundedSender<String>>>>;
 
 #[tokio::main]
 async fn main() {
@@ -28,13 +38,12 @@ async fn main() {
 
     let producer = Arc::new(producer);
 
-    let (tx, _rx) = broadcast::channel::<String>(100);
-    let tx = Arc::new(tx);
+    let clients: Clients = Arc::new(RwLock::new(HashMap::new()));
 
-    let tx_clone = tx.clone();
+    let clients_clone = clients.clone();
     let kafka_brokers_clone = kafka_brokers.clone();
     tokio::spawn(async move {
-        consume_from_queue2(kafka_brokers_clone, tx_clone).await;
+        consume_from_queue2(kafka_brokers_clone, clients_clone).await;
     });
 
     let addr = "0.0.0.0:8080";
@@ -43,15 +52,15 @@ async fn main() {
 
     while let Ok((stream, _)) = listener.accept().await {
         let producer = producer.clone();
-        let tx = tx.clone();
-        tokio::spawn(handle_connection(stream, producer, tx));
+        let clients = clients.clone();
+        tokio::spawn(handle_connection(stream, producer, clients));
     }
 }
 
 async fn handle_connection(
     stream: TcpStream,
     producer: Arc<FutureProducer>,
-    tx: Arc<broadcast::Sender<String>>,
+    clients: Clients,
 ) {
     let ws_stream = match accept_async(stream).await {
         Ok(ws) => ws,
@@ -62,10 +71,12 @@ async fn handle_connection(
     };
 
     let (mut write, mut read) = ws_stream.split();
-    let mut rx = tx.subscribe();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    
+    let mut current_user_id: Option<String> = None;
 
     let write_task = tokio::spawn(async move {
-        while let Ok(msg) = rx.recv().await {
+        while let Some(msg) = rx.recv().await {
             if write.send(Message::Text(msg.into())).await.is_err() {
                 break;
             }
@@ -75,8 +86,13 @@ async fn handle_connection(
     while let Some(msg) = read.next().await {
         match msg {
             Ok(Message::Text(text)) => {
+                let user_id = uuid::Uuid::new_v4().to_string();
+                current_user_id = Some(user_id.clone());
+                
+                clients.write().await.insert(user_id.clone(), tx.clone());
+
                 let user_msg = UserMessage {
-                    user_id: uuid::Uuid::new_v4().to_string(),
+                    user_id: user_id.clone(),
                     content: text.to_string(),
                 };
 
@@ -93,10 +109,14 @@ async fn handle_connection(
         }
     }
 
+    if let Some(user_id) = current_user_id {
+        clients.write().await.remove(&user_id);
+    }
+
     write_task.abort();
 }
 
-async fn consume_from_queue2(broker: String, tx: Arc<broadcast::Sender<String>>) {
+async fn consume_from_queue2(broker: String, clients: Clients) {
     let consumer: StreamConsumer = ClientConfig::new()
         .set("bootstrap.servers", &broker)
         .set("group.id", "api-consumer-group")
@@ -111,7 +131,12 @@ async fn consume_from_queue2(broker: String, tx: Arc<broadcast::Sender<String>>)
             Ok(msg) => {
                 if let Some(payload) = msg.payload() {
                     if let Ok(text) = std::str::from_utf8(payload) {
-                        let _ = tx.send(text.to_string());
+                        if let Ok(processed_msg) = serde_json::from_str::<ProcessedMessage>(text) {
+                            let clients_map = clients.read().await;
+                            if let Some(client_tx) = clients_map.get(&processed_msg.user_id) {
+                                let _ = client_tx.send(processed_msg.content);
+                            }
+                        }
                     }
                 }
             }
